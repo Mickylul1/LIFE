@@ -1,0 +1,657 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+/**
+ * App.jsx
+ * Single-file React + local "backend" (localStorage) Life OS.
+ * - Default export React component (previewable)
+ * - Uses Tailwind classes (requires Tailwind in the host project)
+ * - Uses localStorage as the persistence layer (no remote backend required)
+ *
+ * Setup notes (see canvas top for quick run instructions):
+ *  - Create a Vite React app or use your existing React project
+ *  - Drop this file in as src/App.jsx
+ *  - Install dependencies if you want shadcn/ui or lucide icons (optional)
+ *  - Make sure Tailwind is configured in the host project to render styles
+ *
+ * Features implemented:
+ * - Values/Domains management
+ * - Goals (with optional domain linkage)
+ * - Atomic Tasks (importance, urgency, est minutes)
+ * - Habits (daily/weekly) and simple logging
+ * - Journaling (morning/evening/free)
+ * - Daily planner with "quantum momentum" scoring
+ * - JSON export/import
+ *
+ * This single-file app focuses on UX clarity and production-ready patterns.
+ */
+
+const STORAGE_KEY = "life_os_v1";
+const DATE_FMT = (d) => new Date(d).toISOString().slice(0, 10);
+
+// ---------- persistence helpers ----------
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch (e) {
+    console.error("failed loading state", e);
+    return null;
+  }
+}
+function saveState(state) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    console.error("failed saving state", e);
+  }
+}
+
+// ---------- utilities ----------
+const uid = () => Math.random().toString(36).slice(2, 9);
+const todayStr = () => new Date().toISOString().slice(0, 10);
+
+// default starter template
+const DEFAULT_STATE = {
+  values: [
+    { id: "v1", name: "Health", description: "Physical & mental well-being" },
+    { id: "v2", name: "Relationships", description: "Family & friends" },
+    { id: "v3", name: "Craft", description: "Skill & career" },
+  ],
+  goals: [],
+  tasks: [],
+  habits: [],
+  habitLogs: [],
+  journal: [],
+  settings: {},
+};
+
+// ---------- score (quantum/momentum) ----------
+function scoreTask(task, goal) {
+  // importance [1..5], urgency [1..5], estMinutes
+  const imp = task.importance ?? 3;
+  const urg = task.urgency ?? 3;
+  const est = task.estimatedMinutes ?? 30;
+  const goalMomentum = goal ? 1.25 : 1.0; // tasks linked to goals get boost
+  const quickBoost = est <= 30 ? 1.15 : 1.0; // quick wins
+  const base = imp * 2 + urg; // Eisenhower-like base
+  // recency: newer tasks slightly lower score so older undone get slight boost
+  const ageDays = task.createdAt ? (Math.floor((Date.now() - new Date(task.createdAt)) / (1000 * 60 * 60 * 24))) : 0;
+  const ageBoost = 1 + Math.min(ageDays / 365, 0.2);
+  const score = base * goalMomentum * quickBoost * ageBoost;
+  return Math.round(score * 100) / 100;
+}
+
+// ---------- React App ----------
+export default function App() {
+  const [state, setState] = useState(() => loadState() ?? DEFAULT_STATE);
+  const [tab, setTab] = useState("plan");
+  const [query, setQuery] = useState("");
+  const [selectedValue, setSelectedValue] = useState(null);
+  const [selectedGoal, setSelectedGoal] = useState(null);
+  const [editMode, setEditMode] = useState(null);
+
+  // persist on changes
+  useEffect(() => {
+    saveState(state);
+  }, [state]);
+
+  // ---------- CRUD helpers ----------
+  const addValue = (name, desc) => {
+    const v = { id: uid(), name, description: desc };
+    setState((s) => ({ ...s, values: [v, ...s.values] }));
+    return v;
+  };
+
+  const addGoal = (title, description, domainId, targetDate) => {
+    const g = { id: uid(), title, description, domainId, targetDate, createdAt: new Date().toISOString(), status: "active" };
+    setState((s) => ({ ...s, goals: [g, ...s.goals] }));
+    return g;
+  };
+
+  const addTask = (goalId, title, notes, importance = 3, urgency = 3, est = 30) => {
+    const t = { id: uid(), goalId, title, notes, importance, urgency, estimatedMinutes: est, createdAt: new Date().toISOString(), status: "todo" };
+    setState((s) => ({ ...s, tasks: [t, ...s.tasks] }));
+    return t;
+  };
+
+  const toggleTaskDone = (taskId) => {
+    setState((s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === taskId ? { ...t, status: t.status === "done" ? "todo" : "done", completedAt: t.status === "done" ? null : new Date().toISOString() } : t)) }));
+  };
+
+  const updateTask = (taskId, patch) => {
+    setState((s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === taskId ? { ...t, ...patch } : t)) }));
+  };
+
+  const addHabit = (name, why, cadence = "daily") => {
+    const h = { id: uid(), name, why, cadence, createdAt: new Date().toISOString() };
+    setState((s) => ({ ...s, habits: [h, ...s.habits] }));
+    return h;
+  };
+
+  const logHabit = (habitId, date = todayStr(), done = true) => {
+    const l = { id: uid(), habitId, date, done: done ? 1 : 0 };
+    setState((s) => ({ ...s, habitLogs: [l, ...s.habitLogs] }));
+    return l;
+  };
+
+  const addJournal = (type, content, entryDate = todayStr()) => {
+    const j = { id: uid(), entryDate, type, content };
+    setState((s) => ({ ...s, journal: [j, ...s.journal] }));
+    return j;
+  };
+
+  const exportJson = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `life_os_export_${todayStr()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importJson = (file) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const parsed = JSON.parse(e.target.result);
+        setState(parsed);
+      } catch (err) {
+        alert("Invalid JSON file.");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  // ---------- selectors ----------
+  const goalsByDomain = useMemo(() => {
+    const map = {};
+    state.goals.forEach((g) => {
+      const key = g.domainId || "_none";
+      map[key] = map[key] || [];
+      map[key].push(g);
+    });
+    return map;
+  }, [state.goals]);
+
+  const tasksWithScore = useMemo(() => {
+    return state.tasks.map((t) => {
+      const goal = state.goals.find((g) => g.id === t.goalId);
+      return { ...t, score: scoreTask(t, goal) };
+    }).sort((a, b) => b.score - a.score);
+  }, [state.tasks, state.goals]);
+
+  const topToday = tasksWithScore.filter(t => t.status !== "done").slice(0, 5);
+
+  // habits stats
+  const habitStats = useMemo(() => {
+    return state.habits.map((h) => {
+      const logs = state.habitLogs.filter((l) => l.habitId === h.id);
+      const doneCount = logs.filter(l => l.done === 1).length;
+      const total = logs.length;
+      return { ...h, doneCount, total, successRate: total ? Math.round((doneCount / total) * 100) : 0 };
+    });
+  }, [state.habits, state.habitLogs]);
+
+  // search
+  const searchResults = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return { values: state.values, goals: state.goals, tasks: state.tasks };
+    return {
+      values: state.values.filter(v => v.name.toLowerCase().includes(q) || (v.description || "").toLowerCase().includes(q)),
+      goals: state.goals.filter(g => g.title.toLowerCase().includes(q) || (g.description || "").toLowerCase().includes(q)),
+      tasks: state.tasks.filter(t => t.title.toLowerCase().includes(q) || (t.notes || "").toLowerCase().includes(q)),
+    };
+  }, [query, state]);
+
+  // quick sample actions
+  useEffect(() => {
+    if (!state || !state.goals) return;
+    // seed sample tasks/goals if none exist
+    if (state.goals.length === 0 && state.tasks.length === 0) {
+      const g = addGoal("Ship my portfolio site", "Create a clean portfolio to attract clients", state.values[2].id, null);
+      addTask(g.id, "Sketch the layout (30m)", "Draw wireframe, mobile and desktop", 4, 3, 25);
+      addTask(g.id, "Write about page copy (45m)", "Draft story + 3 case studies", 4, 2, 45);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---------- UI small components ----------
+  function Panel({ title, children, className = "" }) {
+    return (
+      <div className={`bg-white rounded-2xl shadow-sm p-4 ${className}`}>
+        <h3 className="text-lg font-semibold mb-2">{title}</h3>
+        <div className="space-y-2">{children}</div>
+      </div>
+    );
+  }
+
+  function SmallBadge({ children }) {
+    return <span className="inline-block text-xs px-2 py-0.5 bg-gray-100 rounded-full">{children}</span>;
+  }
+
+  // ---------- Main render ----------
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-50 to-slate-100 p-6 font-sans text-slate-800">
+      <header className="max-w-7xl mx-auto mb-6">
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-2xl font-extrabold">Life OS — Quantum Momentum Planner</h1>
+            <p className="text-sm text-slate-600">Values → Goals → Atomic Tasks → Habits → Daily Plan</p>
+          </div>
+          <div className="flex items-center gap-3">
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search tasks, goals, values..." className="border rounded px-3 py-2 text-sm" />
+            <button onClick={() => exportJson()} className="text-sm px-3 py-2 bg-slate-800 text-white rounded">Export</button>
+            <label className="text-sm px-3 py-2 border rounded cursor-pointer">
+              Import
+              <input type="file" accept="application/json" onChange={(e) => importJson(e.target.files[0])} className="hidden" />
+            </label>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto grid grid-cols-12 gap-6">
+        {/* Sidebar */}
+        <aside className="col-span-3">
+          <div className="sticky top-6 space-y-4">
+            <Panel title="Values & Domains">
+              <div className="space-y-2">
+                {state.values.map((v) => (
+                  <div key={v.id} className="flex items-center justify-between">
+                    <div>
+                      <div className="font-medium">{v.name}</div>
+                      <div className="text-sm text-slate-500">{v.description}</div>
+                    </div>
+                    <button onClick={() => { setSelectedValue(v); setEditMode("value"); }} className="text-xs px-2 py-1 border rounded">Edit</button>
+                  </div>
+                ))}
+                <AddValue onAdd={(n, d) => addValue(n, d)} />
+              </div>
+            </Panel>
+
+            <Panel title="Habits">
+              <div className="space-y-2">
+                {state.habits.length === 0 && <div className="text-sm text-slate-500">No habits yet — add one below.</div>}
+                {habitStats.map(h => (
+                  <div key={h.id} className="flex items-center justify-between">
+                    <div>
+                      <div className="font-medium">{h.name} <span className="text-xs text-slate-400">({h.cadence})</span></div>
+                      <div className="text-xs text-slate-500">{h.successRate}% success ({h.doneCount}/{h.total})</div>
+                    </div>
+                    <div className="flex gap-2 items-center">
+                      <button onClick={() => logHabit(h.id, todayStr(), true)} className="text-xs px-2 py-1 border rounded">Mark</button>
+                      <button onClick={() => { setSelectedGoal(h); setEditMode("habit"); }} className="text-xs px-2 py-1 border rounded">Edit</button>
+                    </div>
+                  </div>
+                ))}
+                <AddHabit onAdd={(n, w, c) => addHabit(n, w, c)} />
+              </div>
+            </Panel>
+
+            <Panel title="Quick Actions">
+              <div className="flex flex-col gap-2">
+                <button onClick={() => { setTab("plan"); window.scrollTo({ top: 0, behavior: "smooth" }); }} className="px-3 py-2 rounded bg-slate-800 text-white">Open Today's Plan</button>
+                <button onClick={() => { setTab("journal"); window.scrollTo({ top: 0, behavior: "smooth" }); }} className="px-3 py-2 rounded border">Write Journal</button>
+                <button onClick={() => exportJson()} className="px-3 py-2 rounded border">Download Backup</button>
+              </div>
+            </Panel>
+          </div>
+        </aside>
+
+        {/* Main content */}
+        <section className="col-span-9">
+          <div className="grid grid-cols-3 gap-4 mb-6">
+            <Panel title="Today's Priority" className="col-span-2">
+              <p className="text-sm text-slate-600 mb-2">Top suggestions using momentum scoring.</p>
+              <div className="space-y-2">
+                {topToday.map(t => (
+                  <div key={t.id} className={`p-3 border rounded ${t.status === "done" ? "opacity-60" : ""}`}>
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <div className="font-semibold">{t.title}</div>
+                        <div className="text-xs text-slate-500">{t.notes}</div>
+                        <div className="text-xs mt-1"><SmallBadge>imp:{t.importance}</SmallBadge> <SmallBadge>urg:{t.urgency}</SmallBadge> <SmallBadge>{t.estimatedMinutes}m</SmallBadge> <SmallBadge>score:{t.score}</SmallBadge></div>
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <button className="text-sm px-3 py-1 rounded border" onClick={() => toggleTaskDone(t.id)}>{t.status === "done" ? "Undo" : "Done"}</button>
+                        <button className="text-sm px-3 py-1 rounded border" onClick={() => { setEditMode("task"); setSelectedGoal(t); setSelectedValue(t); }}>{"Edit"}</button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {topToday.length === 0 && <div className="text-sm text-slate-500">No outstanding tasks. Create a habit or add a task.</div>}
+              </div>
+            </Panel>
+
+            <Panel title="Quick Capture" className="col-span-1">
+              <QuickCapture onTask={(t) => addTask(t.goalId, t.title, t.notes, t.importance, t.urgency, t.estimatedMinutes)} onGoal={(title, desc, domainId) => addGoal(title, desc, domainId)} onJournal={(type, content) => addJournal(type, content)} />
+            </Panel>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <Panel title="Goals" className="col-span-1">
+              <div className="space-y-3">
+                {state.goals.length === 0 && <div className="text-sm text-slate-500">No goals yet — add one with Quick Capture or the form below.</div>}
+                {state.goals.map(g => (
+                  <div key={g.id} className="p-2 border rounded">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <div className="font-medium">{g.title}</div>
+                        <div className="text-xs text-slate-500">{g.description}</div>
+                        <div className="text-xs mt-1">Domain: {state.values.find(v => v.id === g.domainId)?.name || "—"}</div>
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <button onClick={() => { setEditMode("goal"); setSelectedGoal(g); }} className="text-xs px-2 py-1 border rounded">Edit</button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                <AddGoal values={state.values} onAdd={(title, desc, domainId, target) => addGoal(title, desc, domainId, target)} />
+              </div>
+            </Panel>
+
+            <Panel title="Tasks" className="col-span-1">
+              <div className="space-y-2">
+                {tasksWithScore.filter(t => t.status !== "done").map(t => (
+                  <div key={t.id} className="p-2 border rounded flex justify-between items-start">
+                    <div>
+                      <div className="font-medium">{t.title}</div>
+                      <div className="text-xs text-slate-500">{t.notes}</div>
+                      <div className="text-xs mt-1">{state.goals.find(g => g.id === t.goalId)?.title || "No goal"} • {t.estimatedMinutes}m • score {t.score}</div>
+                    </div>
+                    <div className="flex flex-col gap-2">
+                      <button onClick={() => toggleTaskDone(t.id)} className="text-xs px-2 py-1 border rounded">Done</button>
+                      <button onClick={() => { setEditMode("task"); setSelectedGoal(t); }} className="text-xs px-2 py-1 border rounded">Edit</button>
+                    </div>
+                  </div>
+                ))}
+                <AddTask goals={state.goals} onAdd={(gId, title, notes, imp, urg, est) => addTask(gId, title, notes, imp, urg, est)} />
+              </div>
+            </Panel>
+          </div>
+
+          <div className="grid grid-cols-3 gap-4 mt-6">
+            <Panel title="Journal" className="col-span-2">
+              <div className="space-y-2">
+                <JournalList journal={state.journal} onAdd={(t, c) => addJournal(t, c)} />
+              </div>
+            </Panel>
+
+            <Panel title="Analytics" className="col-span-1">
+              <div className="text-sm text-slate-600">Simple stats</div>
+              <div className="mt-2 space-y-2">
+                <div>Goals: <strong>{state.goals.length}</strong></div>
+                <div>Open tasks: <strong>{state.tasks.filter(t => t.status !== "done").length}</strong></div>
+                <div>Habits: <strong>{state.habits.length}</strong></div>
+                <div>Journal entries: <strong>{state.journal.length}</strong></div>
+              </div>
+            </Panel>
+          </div>
+
+        </section>
+      </main>
+
+      {/* modals / editor */}
+      {editMode === "value" && selectedValue && (
+        <EditModal title={`Edit value: ${selectedValue.name}`} onClose={() => { setEditMode(null); setSelectedValue(null); }}>
+          <ValueEditor value={selectedValue} onSave={(patch) => { setState(s => ({ ...s, values: s.values.map(v => v.id === selectedValue.id ? { ...v, ...patch } : v) })); setEditMode(null); setSelectedValue(null); }} />
+        </EditModal>
+      )}
+
+      {editMode === "goal" && selectedGoal && (
+        <EditModal title={`Edit goal: ${selectedGoal.title}`} onClose={() => { setEditMode(null); setSelectedGoal(null); }}>
+          <GoalEditor goal={selectedGoal} values={state.values} onSave={(patch) => { setState(s => ({ ...s, goals: s.goals.map(g => g.id === selectedGoal.id ? { ...g, ...patch } : g) })); setEditMode(null); setSelectedGoal(null); }} />
+        </EditModal>
+      )}
+
+      {editMode === "task" && selectedGoal && (
+        <EditModal title={`Edit task: ${selectedGoal.title}`} onClose={() => { setEditMode(null); setSelectedGoal(null); }}>
+          <TaskEditor task={selectedGoal} goals={state.goals} onSave={(patch) => { updateTask(selectedGoal.id, patch); setEditMode(null); setSelectedGoal(null); }} />
+        </EditModal>
+      )}
+
+      {editMode === "habit" && selectedGoal && (
+        <EditModal title={`Edit habit: ${selectedGoal.name}`} onClose={() => { setEditMode(null); setSelectedGoal(null); }}>
+          <div>Habit editing coming soon.</div>
+        </EditModal>
+      )}
+
+      <footer className="max-w-7xl mx-auto mt-8 text-xs text-slate-500">Built as a single-file preview. Copy into a React + Tailwind project to run locally.</footer>
+    </div>
+  );
+}
+
+// ---------- small UI helper components (inline) ----------
+function AddValue({ onAdd }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [desc, setDesc] = useState("");
+  return (
+    <div>
+      {!open ? <button onClick={() => setOpen(true)} className="text-sm px-2 py-1 border rounded">+ Add value</button> : (
+        <div className="space-y-2">
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Value name" className="w-full border px-2 py-1 rounded" />
+          <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Why it matters" className="w-full border px-2 py-1 rounded" />
+          <div className="flex gap-2">
+            <button onClick={() => { if (name) { onAdd(name, desc); setName(""); setDesc(""); setOpen(false); } }} className="px-2 py-1 rounded bg-slate-800 text-white text-sm">Save</button>
+            <button onClick={() => setOpen(false)} className="px-2 py-1 rounded border text-sm">Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AddHabit({ onAdd }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [why, setWhy] = useState("");
+  const [cadence, setCadence] = useState("daily");
+  return (
+    <div>
+      {!open ? <button onClick={() => setOpen(true)} className="text-sm px-2 py-1 border rounded">+ Add habit</button> : (
+        <div className="space-y-2">
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Habit name" className="w-full border px-2 py-1 rounded" />
+          <input value={why} onChange={(e) => setWhy(e.target.value)} placeholder="Why this habit" className="w-full border px-2 py-1 rounded" />
+          <select value={cadence} onChange={(e) => setCadence(e.target.value)} className="w-full border px-2 py-1 rounded">
+            <option value="daily">daily</option>
+            <option value="weekly">weekly</option>
+          </select>
+          <div className="flex gap-2">
+            <button onClick={() => { if (name) { onAdd(name, why, cadence); setName(""); setWhy(""); setOpen(false); } }} className="px-2 py-1 rounded bg-slate-800 text-white text-sm">Save</button>
+            <button onClick={() => setOpen(false)} className="px-2 py-1 rounded border text-sm">Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QuickCapture({ onTask, onGoal, onJournal }) {
+  const [taskTitle, setTaskTitle] = useState("");
+  const [taskGoal, setTaskGoal] = useState(null);
+  const [goalTitle, setGoalTitle] = useState("");
+  const [journalType, setJournalType] = useState("morning");
+  const [journalContent, setJournalContent] = useState("");
+
+  return (
+    <div className="space-y-2">
+      <div>
+        <input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="Capture quick task" className="w-full border px-2 py-1 rounded" />
+        <div className="flex gap-2 mt-2">
+          <button onClick={() => { if (taskTitle) { onTask({ goalId: null, title: taskTitle, notes: "", importance: 3, urgency: 3, estimatedMinutes: 25 }); setTaskTitle(""); } }} className="px-2 py-1 rounded bg-green-600 text-white text-sm">Add task</button>
+        </div>
+      </div>
+
+      <div>
+        <input value={goalTitle} onChange={(e) => setGoalTitle(e.target.value)} placeholder="Quick goal" className="w-full border px-2 py-1 rounded" />
+        <div className="flex gap-2 mt-2">
+          <button onClick={() => { if (goalTitle) { onGoal(goalTitle, "", null); setGoalTitle(""); } }} className="px-2 py-1 rounded bg-blue-600 text-white text-sm">Add goal</button>
+        </div>
+      </div>
+
+      <div>
+        <select value={journalType} onChange={(e) => setJournalType(e.target.value)} className="w-full border px-2 py-1 rounded">
+          <option value="morning">morning</option>
+          <option value="evening">evening</option>
+          <option value="free">free</option>
+        </select>
+        <textarea value={journalContent} onChange={(e) => setJournalContent(e.target.value)} placeholder="Short journal" className="w-full border px-2 py-1 rounded mt-2" rows={3}></textarea>
+        <div className="flex gap-2 mt-2"><button onClick={() => { if (journalContent) { onJournal(journalType, journalContent); setJournalContent(""); } }} className="px-2 py-1 rounded bg-purple-600 text-white text-sm">Save journal</button></div>
+      </div>
+    </div>
+  );
+}
+
+function AddGoal({ values = [], onAdd }) {
+  const [open, setOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [desc, setDesc] = useState("");
+  const [domain, setDomain] = useState("");
+  const [target, setTarget] = useState("");
+  if (!open) return <button onClick={() => setOpen(true)} className="text-sm px-2 py-1 border rounded">+ Add goal</button>;
+  return (
+    <div className="space-y-2">
+      <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Goal title" className="w-full border px-2 py-1 rounded" />
+      <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Why / description" className="w-full border px-2 py-1 rounded" />
+      <select value={domain} onChange={(e) => setDomain(e.target.value)} className="w-full border px-2 py-1 rounded">
+        <option value="">No domain</option>
+        {values.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+      </select>
+      <input value={target} onChange={(e) => setTarget(e.target.value)} placeholder="Target date (YYYY-MM-DD)" className="w-full border px-2 py-1 rounded" />
+      <div className="flex gap-2"><button onClick={() => { if (title) { onAdd(title, desc, domain || null, target || null); setTitle(""); setDesc(""); setOpen(false); } }} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button><button onClick={() => setOpen(false)} className="px-2 py-1 rounded border">Cancel</button></div>
+    </div>
+  );
+}
+
+function AddTask({ goals = [], onAdd }) {
+  const [open, setOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [goalId, setGoalId] = useState("");
+  const [notes, setNotes] = useState("");
+  const [imp, setImp] = useState(3);
+  const [urg, setUrg] = useState(3);
+  const [est, setEst] = useState(30);
+  if (!open) return <button onClick={() => setOpen(true)} className="text-sm px-2 py-1 border rounded">+ Add task</button>;
+  return (
+    <div className="space-y-2">
+      <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Task title" className="w-full border px-2 py-1 rounded" />
+      <select value={goalId} onChange={(e) => setGoalId(e.target.value)} className="w-full border px-2 py-1 rounded">
+        <option value="">No goal</option>
+        {goals.map(g => <option key={g.id} value={g.id}>{g.title}</option>)}
+      </select>
+      <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes" className="w-full border px-2 py-1 rounded" />
+      <div className="flex gap-2">
+        <input type="number" value={imp} onChange={(e) => setImp(Number(e.target.value))} min={1} max={5} className="w-16 border px-2 py-1 rounded" />
+        <input type="number" value={urg} onChange={(e) => setUrg(Number(e.target.value))} min={1} max={5} className="w-16 border px-2 py-1 rounded" />
+        <input type="number" value={est} onChange={(e) => setEst(Number(e.target.value))} className="w-24 border px-2 py-1 rounded" />
+      </div>
+      <div className="flex gap-2"><button onClick={() => { if (title) { onAdd(goalId || null, title, notes, imp, urg, est); setTitle(""); setNotes(""); setOpen(false); } }} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button><button onClick={() => setOpen(false)} className="px-2 py-1 rounded border">Cancel</button></div>
+    </div>
+  );
+}
+
+function JournalList({ journal = [], onAdd }) {
+  const [open, setOpen] = useState(false);
+  const [type, setType] = useState("morning");
+  const [content, setContent] = useState("");
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-2">
+        <button onClick={() => setOpen(!open)} className="text-sm px-2 py-1 border rounded">+ New entry</button>
+        <select value={type} onChange={(e) => setType(e.target.value)} className="border px-2 py-1 rounded text-sm">
+          <option value="morning">morning</option>
+          <option value="evening">evening</option>
+          <option value="free">free</option>
+        </select>
+      </div>
+      {open && (
+        <div className="space-y-2 mb-3">
+          <textarea value={content} onChange={(e) => setContent(e.target.value)} rows={4} className="w-full border px-2 py-1 rounded" />
+          <div className="flex gap-2"><button onClick={() => { if (content) { onAdd(type, content); setContent(""); setOpen(false); } }} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button><button onClick={() => setOpen(false)} className="px-2 py-1 rounded border">Cancel</button></div>
+        </div>
+      )}
+      <div className="space-y-2 max-h-44 overflow-auto">
+        {journal.map(j => (
+          <div key={j.id} className="border rounded p-2 bg-slate-50">
+            <div className="text-xs text-slate-500">{j.entryDate} • {j.type}</div>
+            <div className="mt-1">{j.content.slice(0, 240)}{j.content.length > 240 ? '...' : ''}</div>
+          </div>
+        ))}
+        {journal.length === 0 && <div className="text-sm text-slate-500">No entries yet.</div>}
+      </div>
+    </div>
+  );
+}
+
+function EditModal({ title, children, onClose }) {
+  return (
+    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-40">
+      <div className="bg-white rounded-2xl p-4 w-full max-w-2xl">
+        <div className="flex justify-between items-center mb-4">
+          <h3 className="font-semibold">{title}</h3>
+          <button onClick={onClose} className="px-3 py-1 border rounded">Close</button>
+        </div>
+        <div>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function ValueEditor({ value, onSave }) {
+  const [name, setName] = useState(value.name);
+  const [desc, setDesc] = useState(value.description);
+  return (
+    <div className="space-y-2">
+      <input value={name} onChange={(e) => setName(e.target.value)} className="w-full border px-2 py-1 rounded" />
+      <input value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full border px-2 py-1 rounded" />
+      <div className="flex gap-2"><button onClick={() => onSave({ name, description: desc })} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button></div>
+    </div>
+  );
+}
+
+function GoalEditor({ goal, values = [], onSave }) {
+  const [title, setTitle] = useState(goal.title);
+  const [desc, setDesc] = useState(goal.description);
+  const [domain, setDomain] = useState(goal.domainId || "");
+  const [target, setTarget] = useState(goal.targetDate || "");
+  return (
+    <div className="space-y-2">
+      <input value={title} onChange={(e) => setTitle(e.target.value)} className="w-full border px-2 py-1 rounded" />
+      <input value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full border px-2 py-1 rounded" />
+      <select value={domain} onChange={(e) => setDomain(e.target.value)} className="w-full border px-2 py-1 rounded">
+        <option value="">No domain</option>
+        {values.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+      </select>
+      <input value={target} onChange={(e) => setTarget(e.target.value)} placeholder="YYYY-MM-DD" className="w-full border px-2 py-1 rounded" />
+      <div className="flex gap-2"><button onClick={() => onSave({ title, description: desc, domainId: domain || null, targetDate: target || null })} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button></div>
+    </div>
+  );
+}
+
+function TaskEditor({ task, goals = [], onSave }) {
+  const [title, setTitle] = useState(task.title);
+  const [notes, setNotes] = useState(task.notes || "");
+  const [goalId, setGoalId] = useState(task.goalId || "");
+  const [imp, setImp] = useState(task.importance || 3);
+  const [urg, setUrg] = useState(task.urgency || 3);
+  const [est, setEst] = useState(task.estimatedMinutes || 30);
+  return (
+    <div className="space-y-2">
+      <input value={title} onChange={(e) => setTitle(e.target.value)} className="w-full border px-2 py-1 rounded" />
+      <textarea value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full border px-2 py-1 rounded" rows={3} />
+      <select value={goalId} onChange={(e) => setGoalId(e.target.value)} className="w-full border px-2 py-1 rounded">
+        <option value="">No goal</option>
+        {goals.map(g => <option key={g.id} value={g.id}>{g.title}</option>)}
+      </select>
+      <div className="flex gap-2">
+        <input type="number" value={imp} onChange={(e) => setImp(Number(e.target.value))} min={1} max={5} className="w-16 border px-2 py-1 rounded" />
+        <input type="number" value={urg} onChange={(e) => setUrg(Number(e.target.value))} min={1} max={5} className="w-16 border px-2 py-1 rounded" />
+        <input type="number" value={est} onChange={(e) => setEst(Number(e.target.value))} className="w-24 border px-2 py-1 rounded" />
+      </div>
+      <div className="flex gap-2"><button onClick={() => onSave({ title, notes, goalId: goalId || null, importance: imp, urgency: urg, estimatedMinutes: est })} className="px-2 py-1 rounded bg-slate-800 text-white">Save</button></div>
+    </div>
+  );
+}
